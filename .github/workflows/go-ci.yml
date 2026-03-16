@@ -1,0 +1,66 @@
+name: Go CI & SDK Release
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+      - run: go mod download
+      - run: go build ./...
+      - run: go test ./...
+
+  sdk-release:
+    needs: build-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate SDK
+        if: hashFiles('generate-sdk.sh') != ''
+        run: chmod +x generate-sdk.sh && ./generate-sdk.sh
+
+      - name: Checkout SDK repo
+        if: hashFiles('generate-sdk.sh') != ''
+        uses: actions/checkout@v4
+        with:
+          repository: NothingAsAService/caas-sdk
+          token: ${{ secrets.GITHUB_TOKEN }}
+          path: caas-sdk
+
+      - name: Bump version
+        if: hashFiles('generate-sdk.sh') != ''
+        id: bump
+        run: |
+          IFS='.' read -r MAJOR MINOR PATCH < caas-sdk/VERSION
+          MSG=$(git log -1 --pretty=%B)
+          if [[ "$MSG" == *"BREAKING CHANGE"* || "$MSG" == *"!"* ]]; then
+            echo "new=$((MAJOR+1)).0.0" >> $GITHUB_OUTPUT
+          elif [[ "$MSG" == feat:* ]]; then
+            echo "new=$MAJOR.$((MINOR+1)).0" >> $GITHUB_OUTPUT
+          else
+            echo "new=$MAJOR.$MINOR.$((PATCH+1))" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Sync & push SDK
+        if: hashFiles('generate-sdk.sh') != ''
+        run: |
+          rsync -av --delete sdk/ caas-sdk/
+          echo "${{ steps.bump.outputs.new }}" > caas-sdk/VERSION
+          cd caas-sdk
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add .
+          git commit -m "release: sdk v${{ steps.bump.outputs.new }}" || echo "No changes"
+          git push
